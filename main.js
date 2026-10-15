@@ -62,7 +62,12 @@ const glados = async () => {
       const action = await checkinRes.json()
       console.log(`[账号 ${accountNo}] 签到接口响应码: ${action?.code ?? '无'}`)
       // 仅在响应明确说明重复签到时接受 code=1，随后仍验证登录状态。
-      const alreadyCheckedIn = action?.code === 1 && /^Checkin Repeats! Please Try Tomorrow[!.]?$/i.test(String(action?.message || '').trim())
+      const repeatMessages = [
+        'checkin repeats! please try tomorrow',
+        "today's observation logged. return tomorrow for more points",
+      ]
+      const responseMessage = String(action?.message || '').trim().replace(/[!.]+$/, '').toLowerCase()
+      const alreadyCheckedIn = action?.code === 1 && repeatMessages.includes(responseMessage)
       if (action?.code !== 0 && !alreadyCheckedIn) {
         throw new Error(`签到被拒绝 (code=${Number.isInteger(action?.code) ? action.code : '无'})；请从同一登录浏览器更新 GLADOS 和 GLADOS_UA`)
       }
