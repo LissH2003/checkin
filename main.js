@@ -1,34 +1,48 @@
-// ========== 工具函数：敏感信息脱敏 ==========
-// 只显示首尾各4位，避免日志泄露密钥
-const mask = (str, startLen = 4, endLen = 4) => {
-  if (!str || typeof str !== 'string') return '***'
-  if (str.length <= startLen + endLen) return '*'.repeat(str.length)
-  return str.slice(0, startLen) + '****' + str.slice(-endLen)
+// 网络异常与响应解析错误不输出请求头、Cookie 或通知凭据。
+const request = async (url, options) => {
+  let response
+  try {
+    response = await fetch(url, { ...options, signal: AbortSignal.timeout(30000) })
+  } catch {
+    throw new Error('网络请求失败或超时')
+  }
+  return {
+    ok: response.ok,
+    status: response.status,
+    statusText: '',
+    json: async () => {
+      try {
+        return await response.json()
+      } catch {
+        throw new Error('接口返回的不是有效 JSON')
+      }
+    },
+  }
 }
+const lines = (value) => String(value || '').split(/\r?\n/).map(line => line.trim()).filter(Boolean)
 // ========== GLaDOS 签到核心逻辑 ==========
 const glados = async () => {
   const notice = []
   const pointsSummary = [] // 用于最终汇总各账号积分
   console.log('========== GLaDOS 签到任务开始 ==========')
   // 环境变量检测
-  if (!process.env.GLADOS) {
-    console.log('⚠️  未配置 GLADOS 环境变量，跳过签到任务')
-    return notice
+  const agents = lines(process.env.GLADOS_UA)
+  const cookies = lines(process.env.GLADOS)
+  if (!cookies.length) throw new Error('未配置 GLADOS，请更新登录 Cookie')
+  if (!agents.length) throw new Error('未配置 GLADOS_UA，请填写同一登录浏览器的 navigator.userAgent')
+  if (agents.length !== 1 && agents.length !== cookies.length) {
+    throw new Error('GLADOS_UA 必须为一行共用，或与 GLADOS 账号数一致')
   }
-  const agents = String(process.env.GLADOS_UA || '').split('\n').filter(Boolean)
-  const cookies = String(process.env.GLADOS).split('\n').filter(Boolean)
   console.log(`📋 共检测到 ${cookies.length} 个账号`)
-  console.log(`📋 自定义 UA 数量: ${agents.length}${agents.length < cookies.length ? '（不足时将使用默认UA）' : ''}`)
+  console.log(`📋 自定义 UA 数量: ${agents.length}`)
   for (const [index, cookie] of cookies.entries()) {
     const accountNo = index + 1
     console.log(`\n[账号 ${accountNo}] ---------- 开始处理 ----------`)
-    console.log(`[账号 ${accountNo}] Cookie: ${mask(cookie)}`)
     try {
       const domain = process.env.DOMAIN || 'glados.cloud'
-      const ua = agents[index] || agents[0] || 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36'
+      const ua = agents.length === 1 ? agents[0] : agents[index]
       
       console.log(`[账号 ${accountNo}] 目标域名: ${domain}`)
-      console.log(`[账号 ${accountNo}] UA: ${mask(ua, 8, 8)}`)
       const common = {
         'cookie': cookie,
         'referer': `https://${domain}/console/checkin`,
@@ -36,7 +50,7 @@ const glados = async () => {
       }
       // 1. 执行签到（与原代码顺序完全一致）
       console.log(`[账号 ${accountNo}] 正在执行签到请求...`)
-      const checkinRes = await fetch(`https://${domain}/api/user/checkin`, {
+      const checkinRes = await request(`https://${domain}/api/user/checkin`, {
         method: 'POST',
         headers: { ...common, 'content-type': 'application/json' },
         body: JSON.stringify({ token: domain }),
@@ -47,17 +61,17 @@ const glados = async () => {
       }
       const action = await checkinRes.json()
       console.log(`[账号 ${accountNo}] 签到接口响应码: ${action?.code ?? '无'}`)
-      // code=0 签到成功；code=1 表示今日已签到过（属正常情况，仍继续查询剩余天数与积分）
-      const alreadyCheckedIn = action?.code === 1
+      // 仅在响应明确说明重复签到时接受 code=1，随后仍验证登录状态。
+      const alreadyCheckedIn = action?.code === 1 && /^Checkin Repeats! Please Try Tomorrow[!.]?$/i.test(String(action?.message || '').trim())
       if (action?.code !== 0 && !alreadyCheckedIn) {
-        throw new Error(`${action?.message || '签到失败'} (code=${action.code}${action?.reason ? ', reason=' + action.reason : ''})`)
+        throw new Error(`签到被拒绝 (code=${Number.isInteger(action?.code) ? action.code : '无'})；请从同一登录浏览器更新 GLADOS 和 GLADOS_UA`)
       }
       if (alreadyCheckedIn) {
         console.log(`[账号 ${accountNo}] 今日已签到过，继续查询剩余天数与积分...`)
       }
       // 2. 获取账号状态（签到后更新剩余天数）
       console.log(`[账号 ${accountNo}] 正在获取账号状态...`)
-      const statusRes = await fetch(`https://${domain}/api/user/status`, {
+      const statusRes = await request(`https://${domain}/api/user/status`, {
         method: 'GET',
         headers: { ...common },
       })
@@ -67,7 +81,7 @@ const glados = async () => {
       const status = await statusRes.json()
       console.log(`[账号 ${accountNo}] 状态接口响应码: ${status?.code ?? '无'}`)
       if (status?.code !== 0) {
-        throw new Error(`登录状态异常: ${status?.message || '未知错误'} (code=${status.code})`)
+        throw new Error('登录状态异常，请更新登录 Cookie 和 UA')
       }
       // 签到成功
       const leftDays = Number(status?.data?.leftDays)
@@ -76,7 +90,7 @@ const glados = async () => {
       let currentPoints = null
       try {
         console.log(`[账号 ${accountNo}] 正在获取积分...`)
-        const pointsRes = await fetch(`https://${domain}/api/user/points`, {
+        const pointsRes = await request(`https://${domain}/api/user/points`, {
           method: 'GET',
           headers: { ...common },
         })
@@ -86,7 +100,7 @@ const glados = async () => {
         const pointsData = await pointsRes.json()
         console.log(`[账号 ${accountNo}] 积分接口响应码: ${pointsData?.code ?? '无'}`)
         if (pointsData?.code !== 0) {
-          throw new Error(`获取积分失败: ${pointsData?.message || '未知错误'} (code=${pointsData?.code})`)
+          throw new Error('积分查询被拒绝')
         }
         currentPoints = Number(pointsData?.points) || 0
         console.log(`[账号 ${accountNo}] 💰 当前积分: ${currentPoints} 点`)
@@ -97,14 +111,14 @@ const glados = async () => {
       }
 
       // ========== 4. 积分自动兑换（满500积分自动消耗500积分兑换100天） ==========
-      // 开关：AUTO_EXCHANGE，默认开启；设为 false 可关闭
+      // 开关：AUTO_EXCHANGE，默认关闭；只有显式设为 true 才允许消耗积分。
       // 阈值：EXCHANGE_THRESHOLD，默认 500
-      const autoExchange = String(process.env.AUTO_EXCHANGE || 'true').toLowerCase() !== 'false'
+      const autoExchange = String(process.env.AUTO_EXCHANGE || 'false').trim().toLowerCase() === 'true'
       const exchangeThreshold = Number(process.env.EXCHANGE_THRESHOLD || 500)
       if (autoExchange && currentPoints != null && currentPoints >= exchangeThreshold) {
         try {
           console.log(`[账号 ${accountNo}] 积分 ${currentPoints} ≥ ${exchangeThreshold}，自动兑换 100 天...`)
-          const exRes = await fetch(`https://${domain}/api/user/exchange`, {
+          const exRes = await request(`https://${domain}/api/user/exchange`, {
             method: 'POST',
             headers: { ...common, 'content-type': 'application/json' },
             body: JSON.stringify({ planType: 'plan500' }),
@@ -115,13 +129,13 @@ const glados = async () => {
           const ex = await exRes.json()
           console.log(`[账号 ${accountNo}] 兑换接口响应码: ${ex?.code ?? '无'}`)
           if (ex?.code !== 0) {
-            throw new Error(`${ex?.message || '兑换失败'} (code=${ex?.code})`)
+            throw new Error('积分兑换被拒绝')
           }
           const remain = Number(ex?.points) || 0
           console.log(`[账号 ${accountNo}] ✅ 自动兑换成功，消耗500积分，剩余积分: ${remain}`)
           notice.push(
             `【账号${accountNo}】自动兑换成功`,
-            `兑换结果: ${ex?.message || '消耗500积分兑换100天'}`,
+            '兑换结果: 消耗500积分兑换100天',
             `剩余积分: ${remain}`
           )
         } catch (exErr) {
@@ -139,16 +153,16 @@ const glados = async () => {
       // ========== 新增部分结束 ==========
 
       console.log(`[账号 ${accountNo}] ✅ ${alreadyCheckedIn ? '今日已签到过' : '签到成功'}`)
-      console.log(`[账号 ${accountNo}] 返回消息: ${action?.message || (alreadyCheckedIn ? '今日已签到过' : '')}`)
       console.log(`[账号 ${accountNo}] 剩余天数: ${leftDays} 天`)
       console.log(`[账号 ${accountNo}] 当前积分: ${currentPoints != null ? currentPoints + ' 点' : '查询失败'}`)
       notice.push(
         `【账号${accountNo}】签到成功`,
-        `${alreadyCheckedIn ? '今日已签到过（无新增积分）' : action?.message}`,
+        alreadyCheckedIn ? '今日已签到过（无新增积分）' : '签到接口确认成功',
         `剩余天数: ${leftDays} 天`,
         `当前积分: ${currentPoints != null ? currentPoints + ' 点' : '查询失败'}`
       )
     } catch (error) {
+      process.exitCode = 1
       console.error(`[账号 ${accountNo}] ❌ 签到失败`)
       console.error(`[账号 ${accountNo}] 错误详情: ${error.message}`)
       
@@ -205,9 +219,8 @@ const notify = async (notice) => {
         const appToken = parts[1]
         const uids = parts.slice(2)
         
-        console.log(`[通知 ${channelNo}] appToken: ${mask(appToken)}`)
         console.log(`[通知 ${channelNo}] 推送UID数量: ${uids.length}`)
-        const res = await fetch(`https://wxpusher.zjiecode.com/api/send/message`, {
+        const res = await request(`https://wxpusher.zjiecode.com/api/send/message`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -219,9 +232,8 @@ const notify = async (notice) => {
           }),
         })
         const result = await res.json()
-        console.log(`[通知 ${channelNo}] 接口完整响应: ${JSON.stringify(result)}`)
         if (result.code !== 1000) {
-          throw new Error(`${result.msg} (code=${result.code})`)
+          throw new Error('通知接口拒绝请求，请检查通知配置')
         }
         console.log(`[通知 ${channelNo}] ✅ WxPusher 推送成功`)
       } else if (option.startsWith('pushplus:')) {
@@ -229,8 +241,7 @@ const notify = async (notice) => {
         console.log(`\n[通知 ${channelNo}] 正在推送至 ${channelType}`)
         
         const token = option.split(':')[1]
-        console.log(`[通知 ${channelNo}] Token: ${mask(token)}`)
-        const res = await fetch(`https://www.pushplus.plus/send`, {
+        const res = await request(`https://www.pushplus.plus/send`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -241,9 +252,8 @@ const notify = async (notice) => {
           }),
         })
         const result = await res.json()
-        console.log(`[通知 ${channelNo}] 接口完整响应: ${JSON.stringify(result)}`)
         if (result.code !== 200) {
-          throw new Error(`${result.msg} (code=${result.code})`)
+          throw new Error('通知接口拒绝请求，请检查通知配置')
         }
         console.log(`[通知 ${channelNo}] ✅ PushPlus 推送成功`)
       } else if (option.startsWith('bark:')) {
@@ -251,8 +261,7 @@ const notify = async (notice) => {
         console.log(`\n[通知 ${channelNo}] 正在推送至 ${channelType}`)
         
         const barkKey = option.split(':')[1]
-        console.log(`[通知 ${channelNo}] Bark密钥: ${mask(barkKey)}`)
-        const res = await fetch(`https://api.day.app/${barkKey}`, {
+        const res = await request(`https://api.day.app/${barkKey}`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -261,9 +270,8 @@ const notify = async (notice) => {
           }),
         })
         const result = await res.json()
-        console.log(`[通知 ${channelNo}] 接口完整响应: ${JSON.stringify(result)}`)
         if (result.code !== 200) {
-          throw new Error(`${result.message} (code=${result.code})`)
+          throw new Error('通知接口拒绝请求，请检查通知配置')
         }
         console.log(`[通知 ${channelNo}] ✅ Bark 推送成功`)
       } else if (option.startsWith('qyweixin:')) {
@@ -271,9 +279,8 @@ const notify = async (notice) => {
         console.log(`\n[通知 ${channelNo}] 正在推送至 ${channelType}`)
         
         const qyToken = option.split(':')[1]
-        console.log(`[通知 ${channelNo}] Webhook Key: ${mask(qyToken)}`)
         const qyweixinNotifyRebotUrl = 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=' + qyToken
-        const res = await fetch(qyweixinNotifyRebotUrl, {
+        const res = await request(qyweixinNotifyRebotUrl, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -284,17 +291,15 @@ const notify = async (notice) => {
           }),
         })
         const result = await res.json()
-        console.log(`[通知 ${channelNo}] 接口完整响应: ${JSON.stringify(result)}`)
         if (result.errcode !== 0) {
-          throw new Error(`${result.errmsg} (errcode=${result.errcode})`)
+          throw new Error('通知接口拒绝请求，请检查通知配置')
         }
         console.log(`[通知 ${channelNo}] ✅ 企业微信推送成功`)
       } else {
         // 兼容旧格式：无前缀默认走 pushplus
         channelType = '默认PushPlus(兼容旧格式)'
         console.log(`\n[通知 ${channelNo}] 未识别渠道前缀，使用 ${channelType}`)
-        console.log(`[通知 ${channelNo}] Token: ${mask(option)}`)
-        const res = await fetch(`https://www.pushplus.plus/send`, {
+        const res = await request(`https://www.pushplus.plus/send`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -305,13 +310,13 @@ const notify = async (notice) => {
           }),
         })
         const result = await res.json()
-        console.log(`[通知 ${channelNo}] 接口完整响应: ${JSON.stringify(result)}`)
         if (result.code !== 200) {
-          throw new Error(`${result.msg} (code=${result.code})`)
+          throw new Error('通知接口拒绝请求，请检查通知配置')
         }
         console.log(`[通知 ${channelNo}] ✅ PushPlus 推送成功`)
       }
     } catch (error) {
+      process.exitCode = 1
       console.error(`[通知 ${channelNo}] ❌ ${channelType} 推送失败`)
       console.error(`[通知 ${channelNo}] 错误详情: ${error.message}`)
       // 单个渠道失败不中断其他渠道推送
@@ -323,10 +328,10 @@ const notify = async (notice) => {
 const main = async () => {
   const notice = await glados()
   await notify(notice)
-  console.log('\n🎉 全部任务执行完毕')
+  console.log(process.exitCode ? '\n任务结束，存在失败，请检查上方日志' : '\n全部任务执行完毕')
 }
 // 全局错误捕获，避免程序静默失败
 main().catch(err => {
-  console.error('❌ 全局未捕获错误:', err)
+  console.error('❌ 任务失败:', err.message)
   process.exit(1)
 })

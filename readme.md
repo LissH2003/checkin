@@ -12,7 +12,7 @@ GitHub Actions 实现 [GLaDOS][glados] 自动签到
 
 1. 添加 Cookie 到 Secret `GLADOS`,cookie格式 gld:sess.sig=对应的值; gld:sess=对应的值; koa:sess.sig=对应的值; koa:sess=对应的值
    
-1. cookie获取，浏览器按f12存储里面就是，四个都要带上
+1. cookie获取，浏览器按f12存储里面就是，优先复制当前登录请求的完整 Cookie 请求头值，至少包含该会话的 `gld:sess` 和 `gld:sess.sig`；同一账号放在同一行
 
 1. 添加同一浏览器的浏览器代理到 Secret `GLADOS_UA` (浏览器控制台执行 `navigator.userAgent` 获取)
 
@@ -22,7 +22,7 @@ GitHub Actions 实现 [GLaDOS][glados] 自动签到
 1. 启用 Actions, 每天北京时间 00:10 自动签到
 1. 添加了workflow控制台显示每个账号当前积分的功能和当前积分通知推送
 1. 已实现自定义签到域名，在环境机密中加入 DOMAIN railgun.info
-1. 添加了满500积分自动兑换天数，默认是500积分自动兑换，需要调整可以新增Action环境变量机密，参数为下
+1. 添加了满500积分自动兑换天数，默认关闭，只有 Secret `AUTO_EXCHANGE` 设为 `true` 才会消耗积分兑换，需要调整可以新增Action环境变量机密，参数为下
 
 | 变量 | 默认值 | 说明 |
 | ---- | ---- | ---- |
@@ -30,6 +30,8 @@ GitHub Actions 实现 [GLaDOS][glados] 自动签到
 | EXCHANGE_THRESHOLD | 500 | 兑换触发阈值 |
 
 
+
+更新 Secrets 后，在 Actions → run → Run workflow 手动运行，并核对 GLaDOS 签到记录。缺少 Cookie/UA、签到失败或通知失败都会让工作流报错；单个账号失败仍继续处理其他账号。
 
 ## 高级功能
 
